@@ -1,0 +1,166 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>分类展示</title>
+    <link rel="stylesheet" href="{% static 'fs/css/category.css' %}">
+    <!-- Masonry CSS - 优先使用本地文件 -->
+    <link rel="stylesheet" href="{% static 'fs/css/masonry.min.css' %}" onerror="this.href='https://unpkg.com/masonry-layout@4.2.2/dist/masonry.min.css'">
+    <!-- ImagesLoaded for Masonry - 优先使用本地文件 -->
+    <script src="{% static 'fs/js/imagesloaded.pkgd.min.js' %}" onerror="this.src='https://unpkg.com/imagesloaded@5/imagesloaded.pkgd.min.js'"></script>
+    <!-- Masonry JavaScript - 优先使用本地文件 -->
+    <script src="{% static 'fs/js/masonry.pkgd.min.js' %}" onerror="this.src='https://unpkg.com/masonry-layout@4.2.2/dist/masonry.pkgd.min.js'"></script>
+    <!-- Packery for drag and drop - 优先使用本地文件 -->
+    <script src="{% static 'fs/js/packery.pkgd.min.js' %}" onerror="this.src='https://unpkg.com/packery@2.1.2/dist/packery.pkgd.min.js'"></script>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>📂 分类展示</h1>
+            <div class="toolbar">
+                <button class="back-btn" onclick="window.history.back()">← 返回</button>
+            </div>
+        </div>
+
+        <div class="content">
+            <!-- 分类云 -->
+            <div class="category-cloud">
+                <h2>分类云</h2>
+                <div class="cloud-container" id="categoryCloud">
+                    {% for category in categories %}
+                    <span class="cloud-item category-item"
+                          data-id="{{ category.id }}"
+                          data-count="{{ category.file_count }}"
+                          onclick="loadCategoryFiles({{ category.id }}, '{{ category.name }}')">
+                        {{ category.name }}
+                        <span class="count">({{ category.file_count }})</span>
+                    </span>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <!-- 文件展示区域 -->
+            <div class="files-section" id="filesSection" style="display: none;">
+                <div class="section-header">
+                    <h2 id="sectionTitle">分类文件</h2>
+                    <div class="toolbar">
+                        <div class="search-box">
+                            <span class="search-icon">🔍</span>
+                            <input type="text" id="searchInput" placeholder="搜索文件..." oninput="debounceSearch()">
+                        </div>
+                        <div class="view-toggle">
+                            <button class="view-btn active" onclick="switchView('grid')" title="网格视图">⊞</button>
+                            <button class="view-btn" onclick="switchView('masonry')" title="瀑布流视图">▦</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="filters">
+                <div class="filter-group">
+                    <label class="filter-label">分类</label>
+                    <select class="filter-select" id="categoryFilter" onchange="onFilterChange()">
+                        <option value="">全部</option>
+                        <!-- 分类选项将通过JavaScript动态加载 -->
+                    </select>
+                </div>
+                <div class="filter-group">
+                    <label class="filter-label">专辑</label>
+                    <select class="filter-select" id="albumFilter" onchange="onFilterChange()">
+                        <option value="">全部</option>
+                        <!-- 专辑选项将通过JavaScript动态加载 -->
+                    </select>
+                </div>
+                <div class="filter-group">
+                    <label class="filter-label">主题</label>
+                    <select class="filter-select" id="subjectFilter" onchange="onFilterChange()">
+                        <option value="">全部</option>
+                        <!-- 主题选项将通过JavaScript动态加载 -->
+                    </select>
+                </div>
+                <div class="filter-group">
+                    <label class="filter-label">级别</label>
+                    <select class="filter-select" id="levelFilter" onchange="onFilterChange()">
+                        <option value="">全部</option>
+                        <!-- 级别选项将通过JavaScript动态加载 -->
+                    </select>
+                </div>
+                <div class="filter-group">
+                    <label class="filter-label">作者</label>
+                    <select class="filter-select" id="authorFilter" onchange="onFilterChange()">
+                        <option value="">全部</option>
+                        <!-- 作者选项将通过JavaScript动态加载 -->
+                    </select>
+                </div>
+                <div class="filter-group">
+                    <label class="filter-label">类型</label>
+                    <select class="filter-select" id="typeFilter" onchange="loadFiles()">
+                        <option value="">全部</option>
+                        <optgroup label="图片">
+                            <option value="category:image">图片</option>
+                            <option value="jpg">JPG</option>
+                            <option value="png">PNG</option>
+                            <option value="gif">GIF</option>
+                            <option value="webp">WEBP</option>
+                            <option value="bmp">BMP</option>
+                        </optgroup>
+                        <optgroup label="视频">
+                            <option value="category:video">视频</option>
+                            <option value="mp4">MP4</option>
+                            <option value="avi">AVI</option>
+                            <option value="mov">MOV</option>
+                            <option value="mkv">MKV</option>
+                        </optgroup>
+                        <optgroup label="音频">
+                            <option value="category:audio">音频</option>
+                            <option value="mp3">MP3</option>
+                            <option value="wav">WAV</option>
+                            <option value="flac">FLAC</option>
+                        </optgroup>
+                        <optgroup label="文档">
+                            <option value="category:document">文档</option>
+                            <option value="pdf">PDF</option>
+                            <option value="doc">DOC</option>
+                            <option value="docx">DOCX</option>
+                            <option value="txt">TXT</option>
+                        </optgroup>
+                        <optgroup label="压缩">
+                            <option value="category:archive">压缩</option>
+                            <option value="zip">ZIP</option>
+                            <option value="rar">RAR</option>
+                            <option value="7z">7Z</option>
+                        </optgroup>
+                        <optgroup label="代码">
+                            <option value="category:code">代码</option>
+                        </optgroup>
+                        <optgroup label="其他">
+                            <option value="category:other">其他类型</option>
+                        </optgroup>
+                    </select>
+                </div>
+                </div>
+
+                <div class="display-container">
+                    <div class="grid-view active" id="gridView"></div>
+                    <div class="masonry-view" id="masonryView"></div>
+                </div>
+
+                <div class="pagination" id="pagination"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 查看器模态框 -->
+    <div class="viewer-modal" id="viewerModal">
+        <div class="viewer-content">
+            <button class="viewer-close" onclick="closeViewer()">×</button>
+            <div id="viewerContent"></div>
+        </div>
+    </div>
+
+    <!-- 引入 hls.js 库 - 优先使用本地文件 -->
+    <script src="{% static 'fs/js/hls.min.js' %}" onerror="this.src='https://cdn.jsdelivr.net/npm/hls.js@latest'"></script>
+    <script src="{% static 'fs/js/category.js' %}"></script>
+</body>
+</html>
