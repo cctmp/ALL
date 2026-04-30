@@ -122,18 +122,10 @@ def file_list(request):
         Http404: 如果发生数据库查询错误
     """
     try:
-        # 获取所有分类，按排序顺序和名称排序
-        categories = FileAppertain.objects.filter(flag='C').order_by('sort_order', 'name')
-        # 获取所有标签，按排序顺序和名称排序
-        tags = FileAppertain.objects.filter(flag='T').order_by('sort_order', 'name')
-
-        context = {
-            'categories': categories,
-            'tags': tags,
-        }
-        logger.debug(f"file_list: 成功加载 {len(categories)} 个分类和 {len(tags)} 个标签")
-        return render(request, 'fs/all.html', context)
-
+        # all.html 的浏览数据统一由前端通过 API 从 Redis 缓存读取。
+        # 这里仅返回页面骨架，避免首次渲染阶段访问 MySQL。
+        logger.debug("file_list: 返回页面骨架，由前端 API 加载缓存数据")
+        return render(request, 'fs/all.html', {})
     except Exception as e:
         logger.error(f"file_list: 处理请求时发生错误 - {str(e)}")
         raise Http404("加载文件列表数据失败")
