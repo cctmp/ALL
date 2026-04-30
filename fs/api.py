@@ -520,6 +520,10 @@ FS_WARMUP_LOCK_TIMEOUT_SECONDS = 60 * 60 * 6  # 6 小时（避免预热较慢时
 FS_WARMUP_DEFAULT_PAGE_SIZE = 20
 FS_WARMUP_STALE_SECONDS = 60 * 5  # 5 分钟内没有更新且锁不存在，则视为陈旧状态
 
+FS_FULL_DATA_KEY = f"fs_full_data:{CACHE_VERSION}"
+FS_FULL_DATA_STAGING_KEY = f"fs_full_data_staging:{CACHE_VERSION}"
+
+
 
 def _get_fs_cache():
     """获取 FS 使用的默认缓存（Redis）"""
@@ -557,13 +561,16 @@ def _normalize_warmup_status(cache, status):
     - updated_at 很久未更新，也视为陈旧状态
     """
     if not status:
-        # 状态键可能已过期，但默认列表缓存仍在 Redis，此时应视为“可直接使用”
-        if _is_default_file_list_page_cached():
+        # 状态键可能已过期，但全量缓存仍在 Redis，此时应视为“可直接使用”
+        full_dataset = _get_full_dataset_or_none(cache)
+        if full_dataset is not None:
             normalized = {
                 'ready': True,
                 'running': False,
                 'progress': 100,
                 'step': '缓存可用',
+                'cached_count': len(full_dataset),
+                'total_count': len(full_dataset),
                 'version': CACHE_VERSION,
                 'updated_at': timezone.now().isoformat(),
             }
@@ -572,15 +579,7 @@ def _normalize_warmup_status(cache, status):
         return _build_not_ready_warmup_status()
 
     if status.get('ready'):
-        total_pages = int(status.get('total_pages') or 0)
-        cached_pages = int(status.get('cached_pages') or 0)
-        # ready 状态下若已记录分页总数，但缓存页数不足，判定为未完成并允许重新预热
-        if total_pages > 0 and cached_pages < total_pages:
-            normalized = _build_not_ready_warmup_status(step='分页缓存不完整，需重新预热', progress=0, running=False)
-            cache.set(FS_WARMUP_STATUS_KEY, normalized, timeout=FS_WARMUP_LOCK_TIMEOUT_SECONDS)
-            return normalized
-        # ready 但默认首页缓存已失效，状态判定为未预热，允许自动重新缓存
-        if not _is_default_file_list_page_cached():
+        if _get_full_dataset_or_none(cache) is None:
             normalized = _build_not_ready_warmup_status(step='缓存不存在，需重新预热', progress=0, running=False)
             cache.set(FS_WARMUP_STATUS_KEY, normalized, timeout=FS_WARMUP_LOCK_TIMEOUT_SECONDS)
             return normalized
@@ -619,113 +618,122 @@ def _normalize_warmup_status(cache, status):
     return normalized
 
 
-def _get_default_file_list_cache_key(page: int, page_size: int) -> str:
-    """默认页面参数（对应前端首次加载）生成文件列表缓存 key"""
-    return FSCacheManager.get_cache_key(
-        'file_list',
-        page=page,
-        page_size=page_size,
-        # 下列参数默认为空字符串，FSCacheManager 会自动忽略空值
-        search='',
-        type='',
-        level='',
-        status='',
-        category_id='',
-        tag_id='',
-        uncategorized='',
-        untagged='',
-        author='',
-        album='',
-        subject='',
-    )
-
-
-def _is_default_file_list_page_cached(page: int = 1, page_size: int = FS_WARMUP_DEFAULT_PAGE_SIZE) -> bool:
-    """判断默认分页缓存是否存在。"""
-    cache = _get_fs_cache()
-    cache_key = _get_default_file_list_cache_key(page, page_size)
-    return cache.get(cache_key) is not None
-
-
-def _build_default_file_list_payload(page: int, page_size: int, total: int, total_pages: int) -> dict:
-    """构建“前端默认筛选条件”的文件列表数据（用于预热写入 Redis）"""
-    start = (page - 1) * page_size
-    end = start + page_size
-    files_qs = FileInfo.objects.all().order_by('-created_time')[start:end].prefetch_related('appertains__file_appertain')
-
-    file_list = []
-    for file_info in files_qs:
-        categories = []
-        tags = []
-        for rel in file_info.appertains.all():
-            appertain = rel.file_appertain
-            if appertain.flag == 'C':
-                categories.append({'id': appertain.id, 'name': appertain.name})
-            else:
-                tags.append({'id': appertain.id, 'name': appertain.name})
-
-        file_list.append({
-            'id': file_info.id,
-            'code': str(file_info.code),
-            'name': file_info.name,
-            'md5': file_info.md5,
-            'size': file_info.size,
-            'type': file_info.type,
-            'mime': file_info.mime,
-            'level': file_info.level,
-            'status': file_info.status,
-            'delete_time': file_info.delete_time.strftime('%Y-%m-%d %H:%M:%S') if file_info.delete_time else None,
-            'author': file_info.author or '',
-            'album': file_info.album or '',
-            'subject': file_info.subject or '',
-            'remark': file_info.remark or '',
-            'wh': file_info.wh,
-            'source_addr': file_info.source_addr or '',
-            'thumbnail_addr': file_info.thumbnail_addr or '',
-            'hls_addr': file_info.hls_addr or '',
-            'created_time': file_info.created_time.strftime('%Y-%m-%d %H:%M:%S'),
-            'updated_time': file_info.updated_time.strftime('%Y-%m-%d %H:%M:%S'),
-            'categories': categories,
-            'tags': tags,
-            'has_chunks': has_chunks_fast(file_info),
-        })
-
+def _serialize_file_info(file_info):
+    categories = []
+    tags = []
+    for rel in file_info.appertains.all():
+        appertain = rel.file_appertain
+        payload = {'id': appertain.id, 'name': appertain.name}
+        if appertain.flag == 'C':
+            categories.append(payload)
+        else:
+            tags.append(payload)
     return {
-        'files': file_list,
-        'total': total,
-        'page': page,
-        'page_size': page_size,
-        'total_pages': total_pages,
+        'id': file_info.id,
+        'code': str(file_info.code),
+        'name': file_info.name,
+        'md5': file_info.md5,
+        'size': file_info.size,
+        'type': file_info.type,
+        'mime': file_info.mime,
+        'level': file_info.level,
+        'status': file_info.status,
+        'delete_time': file_info.delete_time.strftime('%Y-%m-%d %H:%M:%S') if file_info.delete_time else None,
+        'author': file_info.author or '',
+        'album': file_info.album or '',
+        'subject': file_info.subject or '',
+        'remark': file_info.remark or '',
+        'wh': file_info.wh,
+        'source_addr': file_info.source_addr or '',
+        'thumbnail_addr': file_info.thumbnail_addr or '',
+        'hls_addr': file_info.hls_addr or '',
+        'created_time': file_info.created_time.strftime('%Y-%m-%d %H:%M:%S'),
+        'updated_time': file_info.updated_time.strftime('%Y-%m-%d %H:%M:%S'),
+        'categories': categories,
+        'tags': tags,
+        'has_chunks': has_chunks_fast(file_info),
     }
 
+def _load_full_dataset_from_mysql(on_progress=None):
+    qs = FileInfo.objects.all().order_by('-created_time').prefetch_related('appertains__file_appertain')
+    total = qs.count()
+    out = []
+    for idx, item in enumerate(qs, start=1):
+        out.append(_serialize_file_info(item))
+        if on_progress and (idx == 1 or idx % 100 == 0 or idx == total):
+            on_progress(idx, total)
+    return out
 
-def _warmup_default_file_list_pages(page_size: int, on_page_cached=None):
-    """预热默认条件下的全部分页列表缓存。"""
+def _filter_files_in_memory(dataset, *, search='', file_type='', level='', status='', category_id='', tag_id='', uncategorized='', untagged='', author='', album='', subject=''):
+    image_types=['jpg','jpeg','png','gif','webp','bmp','svg','ico','tiff','tif']
+    video_types=['mp4','avi','mov','wmv','flv','mkv','webm','m4v','3gp','rmvb','rm']
+    audio_types=['mp3','wav','flac','aac','ogg','wma','m4a']
+    document_types=['pdf','doc','docx','xls','xlsx','ppt','pptx','txt','rtf','odt','ods','odp']
+    archive_types=['zip','rar','7z','tar','gz','bz2','xz','iso','dmg']
+    code_types=['js','html','css','py','java','cpp','c','php','rb','go','rs','ts','jsx','tsx','json','xml','yaml','yml']
+    exclude_types=set(image_types+video_types+audio_types+document_types+archive_types+code_types)
+    search_l=search.lower() if search else ''
+    out=[]
+    for f in dataset:
+        if status and status!='all' and f.get('status')!=status: continue
+        t=(f.get('type') or '').lower()
+        if file_type:
+            if file_type.startswith('category:'):
+                c=file_type.replace('category:','')
+                if c=='image' and t not in image_types: continue
+                if c=='video' and t not in video_types: continue
+                if c=='audio' and t not in audio_types: continue
+                if c=='document' and t not in document_types: continue
+                if c=='archive' and t not in archive_types: continue
+                if c=='code' and t not in code_types: continue
+                if c=='other' and t in exclude_types: continue
+            elif file_type=='other' and t in exclude_types: continue
+            elif not file_type.startswith('category:') and t!=file_type: continue
+        if level and f.get('level')!=level: continue
+        if author and author.lower() not in (f.get('author') or '').lower(): continue
+        if album and album.lower() not in (f.get('album') or '').lower(): continue
+        if subject and subject.lower() not in (f.get('subject') or '').lower(): continue
+        cids={str(x['id']) for x in f.get('categories',[])}
+        tids={str(x['id']) for x in f.get('tags',[])}
+        if category_id and str(category_id) not in cids: continue
+        if uncategorized and cids: continue
+        if tag_id and str(tag_id) not in tids: continue
+        if untagged and tids: continue
+        if search_l:
+            blob=' '.join([f.get('name',''),f.get('md5',''),f.get('album',''),f.get('subject',''),f.get('remark',''),f.get('author','')]).lower()
+            if search_l not in blob: continue
+        out.append(f)
+    return out
+
+def _get_full_dataset_or_none(cache):
+    return cache.get(FS_FULL_DATA_KEY)
+
+def _cache_full_dataset(cache, dataset, total_count):
+    # 先写暂存键，再发布正式键；避免读取失败导致正式键被写成 None。
+    cache.set(FS_FULL_DATA_STAGING_KEY, dataset, CACHE_TIMEOUTS['file_list'])
+    staging_data = cache.get(FS_FULL_DATA_STAGING_KEY)
+    if staging_data is None:
+        raise RuntimeError('全量缓存暂存写入失败')
+    cache.set(FS_FULL_DATA_KEY, staging_data, CACHE_TIMEOUTS['file_list'])
+    cache.delete(FS_FULL_DATA_STAGING_KEY)
+
+
+def _sync_single_file_to_full_cache(file_id):
+    """写操作后同步更新 Redis 全量缓存中的单条记录。"""
     cache = _get_fs_cache()
-    total = FileInfo.objects.count()
-    total_pages = (total + page_size - 1) // page_size
-    if total_pages <= 0:
-        total_pages = 1
-    cached_pages = 0
+    dataset = _get_full_dataset_or_none(cache)
+    if dataset is None:
+        return
 
-    for page in range(1, total_pages + 1):
-        cache_key = _get_default_file_list_cache_key(page, page_size)
-        # 如果用户已触发过该页加载并写入了 Redis，这里直接跳过，避免重复查库
-        if cache.get(cache_key) is None:
-            _warmup_default_file_list_page(page, page_size, total=total, total_pages=total_pages)
-        cached_pages += 1
-        if on_page_cached:
-            on_page_cached(page, total_pages, cached_pages)
-    return total, total_pages, cached_pages
-
-
-def _warmup_default_file_list_page(page: int, page_size: int, total: int, total_pages: int):
-    """写入“默认条件”的文件列表某页到 Redis"""
-    cache = _get_fs_cache()
-    payload = _build_default_file_list_payload(page, page_size, total=total, total_pages=total_pages)
-    cache_key = _get_default_file_list_cache_key(page, page_size)
-    cache.set(cache_key, payload, CACHE_TIMEOUTS['file_list'])
-
+    idx = next((i for i, item in enumerate(dataset) if item.get('id') == file_id), None)
+    if idx is None:
+        return
+    try:
+        file_obj = FileInfo.objects.prefetch_related('appertains__file_appertain').get(id=file_id)
+        dataset[idx] = _serialize_file_info(file_obj)
+        _cache_full_dataset(cache, dataset, len(dataset))
+    except FileInfo.DoesNotExist:
+        return
 
 def _warmup_all_fs_job():
     """在后台线程中预热：分类/标签/筛选选项/文件列表到 Redis"""
@@ -774,46 +782,27 @@ def _warmup_all_fs_job():
             'updated_at': timezone.now().isoformat(),
         }, timeout=FS_WARMUP_LOCK_TIMEOUT_SECONDS)
 
-        # 4) 文件列表：预热“默认条件”的全部分页（确保翻页直接命中 Redis）
-        page_size = FS_WARMUP_DEFAULT_PAGE_SIZE
-        def on_page_cached(page, total_pages, cached_pages):
-            # 将文件列表分页进度实时写入缓存状态，供前端异步展示
-            page_progress = 60 + int((page / max(total_pages, 1)) * 35)
+        # 4) 文件列表：一次性全量缓存
+        cache.set(FS_WARMUP_STATUS_KEY, {
+            'ready': False,'running': True,'progress': 70,'step': '全量加载文件数据','version': CACHE_VERSION,'updated_at': timezone.now().isoformat(),
+        }, timeout=FS_WARMUP_LOCK_TIMEOUT_SECONDS)
+        def on_progress(cached_count, total_count):
+            progress = 70 + int((cached_count / max(total_count, 1)) * 25)
             cache.set(FS_WARMUP_STATUS_KEY, {
-                'ready': False,
-                'running': True,
-                'progress': min(page_progress, 95),
-                'step': f'预热文件列表：第 {page}/{total_pages} 页',
-                'current_page': page,
-                'total_pages': total_pages,
-                'cached_pages': cached_pages,
-                'version': CACHE_VERSION,
-                'updated_at': timezone.now().isoformat(),
+                'ready': False, 'running': True, 'progress': min(progress, 95),
+                'step': '正在缓存数据', 'cached_count': cached_count, 'total_count': total_count,
+                'version': CACHE_VERSION, 'updated_at': timezone.now().isoformat(),
             }, timeout=FS_WARMUP_LOCK_TIMEOUT_SECONDS)
 
-        total, total_pages, cached_pages = _warmup_default_file_list_pages(page_size, on_page_cached=on_page_cached)
-        cache.set(FS_WARMUP_STATUS_KEY, {
-            'ready': False,
-            'running': True,
-            'progress': 95,
-            'step': f'预热文件列表完成：共 {total_pages} 页（已缓存 {cached_pages} 页）',
-            'current_page': total_pages,
-            'total_pages': total_pages,
-            'cached_pages': cached_pages,
-            'version': CACHE_VERSION,
-            'updated_at': timezone.now().isoformat(),
-        }, timeout=FS_WARMUP_LOCK_TIMEOUT_SECONDS)
+        dataset = _load_full_dataset_from_mysql(on_progress=on_progress)
+        total = len(dataset)
+        _cache_full_dataset(cache, dataset, total)
+        if _get_full_dataset_or_none(cache) is None:
+            raise RuntimeError('全量缓存发布失败')
 
         cache.set(FS_WARMUP_STATUS_KEY, {
-            'ready': True,
-            'running': False,
-            'progress': 100,
-            'step': '预热完成',
-            'current_page': total_pages,
-            'total_pages': total_pages,
-            'cached_pages': cached_pages,
-            'version': CACHE_VERSION,
-            'updated_at': timezone.now().isoformat(),
+            'ready': True,'running': False,'progress': 100,'step': '预热完成',
+            'cached_count': total,'total_count': total,'version': CACHE_VERSION,'updated_at': timezone.now().isoformat(),
         }, timeout=FS_WARMUP_LOCK_TIMEOUT_SECONDS)
 
     except Exception as e:
@@ -1402,178 +1391,16 @@ def file_list_api(request):
         subject = request.GET.get('subject', '')
 
         cache = _get_fs_cache()
-        cache_key = FSCacheManager.get_cache_key(
-            'file_list',
-            page=page,
-            page_size=page_size,
-            search=search,
-            type=file_type,
-            level=level,
-            status=status,
-            category_id=category_id,
-            tag_id=tag_id,
-            uncategorized=uncategorized,
-            untagged=untagged,
-            author=author,
-            album=album,
-            subject=subject,
-        )
-        cached_data = cache.get(cache_key)
-        if cached_data is not None:
-            return JsonResponse({'success': True, 'data': cached_data})
-        
-        # 构建查询
-        queryset = FileInfo.objects.all()
-        
-        # 状态筛选（如果status为空或'all'，则显示所有状态；否则只显示指定状态）
-        if status and status != 'all':
-            queryset = queryset.filter(status=status)
-        
-        # 类型筛选
-        if file_type:
-            # 文件类型分类定义
-            image_types = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'ico', 'tiff', 'tif']
-            video_types = ['mp4', 'avi', 'mov', 'wmv', 'flv', 'mkv', 'webm', 'm4v', '3gp', 'rmvb', 'rm']
-            audio_types = ['mp3', 'wav', 'flac', 'aac', 'ogg', 'wma', 'm4a']
-            document_types = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'rtf', 'odt', 'ods', 'odp']
-            archive_types = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso', 'dmg']
-            code_types = ['js', 'html', 'css', 'py', 'java', 'cpp', 'c', 'php', 'rb', 'go', 'rs', 'ts', 'jsx', 'tsx', 'json', 'xml', 'yaml', 'yml']
-            
-            if file_type.startswith('category:'):
-                # 按大类筛选
-                category = file_type.replace('category:', '')
-                if category == 'image':
-                    queryset = queryset.filter(type__in=image_types)
-                elif category == 'video':
-                    queryset = queryset.filter(type__in=video_types)
-                elif category == 'audio':
-                    queryset = queryset.filter(type__in=audio_types)
-                elif category == 'document':
-                    queryset = queryset.filter(type__in=document_types)
-                elif category == 'archive':
-                    queryset = queryset.filter(type__in=archive_types)
-                elif category == 'code':
-                    queryset = queryset.filter(type__in=code_types)
-                elif category == 'other':
-                    # 其他类型：排除所有已定义的类型
-                    exclude_types = image_types + video_types + audio_types + document_types + archive_types + code_types
-                    queryset = queryset.exclude(type__in=exclude_types)
-            elif file_type == 'other':
-                # 兼容旧的方式
-                exclude_types = image_types + video_types + audio_types + document_types + archive_types + code_types
-                queryset = queryset.exclude(type__in=exclude_types)
-            else:
-                # 单个文件类型筛选
-                queryset = queryset.filter(type=file_type)
-        
-        # 级别筛选
-        if level:
-            queryset = queryset.filter(level=level)
-        
-        # 作者筛选
-        if author:
-            queryset = queryset.filter(author__icontains=author)
-        
-        # 专辑筛选
-        if album:
-            queryset = queryset.filter(album__icontains=album)
-        
-        # 主题筛选
-        if subject:
-            queryset = queryset.filter(subject__icontains=subject)
-        
-        # 分类筛选
-        if category_id:
-            queryset = queryset.filter(appertains__file_appertain_id=category_id, appertains__file_appertain__flag='C').distinct()
-        elif uncategorized:
-            # 无分类筛选：筛选出没有关联任何分类的文件
-            queryset = queryset.exclude(appertains__file_appertain__flag='C').distinct()
+        dataset = _get_full_dataset_or_none(cache)
+        if dataset is None:
+            return JsonResponse({'success': False, 'message': '缓存尚未就绪，请先完成全量缓存', 'code': 'CACHE_NOT_READY'}, status=409)
 
-        # 标签筛选
-        if tag_id:
-            queryset = queryset.filter(appertains__file_appertain_id=tag_id, appertains__file_appertain__flag='T').distinct()
-        elif untagged:
-            # 无标签筛选：筛选出没有关联任何标签的文件
-            queryset = queryset.exclude(appertains__file_appertain__flag='T').distinct()
-        
-        # 搜索
-        if search:
-            queryset = queryset.filter(
-                models.Q(name__icontains=search) |
-                models.Q(md5__icontains=search) |
-                models.Q(album__icontains=search) |
-                models.Q(subject__icontains=search) |
-                models.Q(remark__icontains=search) |
-                models.Q(author__icontains=search)
-            )
-        
-        # 总数
-        total = queryset.count()
-        
-        # 分页
+        filtered = _filter_files_in_memory(dataset, search=search, file_type=file_type, level=level, status=status, category_id=category_id, tag_id=tag_id, uncategorized=uncategorized, untagged=untagged, author=author, album=album, subject=subject)
+        total = len(filtered)
+        total_pages = (total + page_size - 1) // page_size
         start = (page - 1) * page_size
         end = start + page_size
-        files = queryset.order_by('-created_time')[start:end]
-        
-        # 构建返回数据（优化：使用prefetch_related减少查询次数）
-        file_list = []
-        # 预加载关联的分类和标签关系
-        files = files.prefetch_related('appertains__file_appertain')
-        for file_info in files:
-            # 获取关联的分类和标签（已预加载，不会产生额外查询）
-            categories = []
-            tags = []
-            for rel in file_info.appertains.all():
-                appertain = rel.file_appertain
-                if appertain.flag == 'C':
-                    categories.append({
-                        'id': appertain.id,
-                        'name': appertain.name
-                    })
-                else:
-                    tags.append({
-                        'id': appertain.id,
-                        'name': appertain.name
-                    })
-            
-            file_list.append({
-                'id': file_info.id,
-                'code': str(file_info.code),
-                'name': file_info.name,
-                'md5': file_info.md5,
-                'size': file_info.size,
-                'type': file_info.type,
-                'mime': file_info.mime,
-                'level': file_info.level,
-                'status': file_info.status,
-                'delete_time': file_info.delete_time.strftime('%Y-%m-%d %H:%M:%S') if file_info.delete_time else None,
-                'author': file_info.author or '',
-                'album': file_info.album or '',
-                'subject': file_info.subject or '',
-                'remark': file_info.remark or '',
-                'wh': file_info.wh,
-                'source_addr': file_info.source_addr or '',
-                'thumbnail_addr': file_info.thumbnail_addr or '',
-                'hls_addr': file_info.hls_addr or '',
-                'created_time': file_info.created_time.strftime('%Y-%m-%d %H:%M:%S'),
-                'updated_time': file_info.updated_time.strftime('%Y-%m-%d %H:%M:%S'),
-                'categories': categories,
-                'tags': tags,
-                'has_chunks': has_chunks_fast(file_info),
-            })
-        
-        total_pages = (total + page_size - 1) // page_size
-        payload = {
-            'files': file_list,
-            'total': total,
-            'page': page,
-            'page_size': page_size,
-            'total_pages': total_pages,
-        }
-
-        # 回写缓存
-        cache.set(cache_key, payload, CACHE_TIMEOUTS['file_list'])
-
+        payload = {'files': filtered[start:end], 'total': total, 'page': page, 'page_size': page_size, 'total_pages': total_pages}
         return JsonResponse({'success': True, 'data': payload})
     
     except Exception as e:
@@ -1652,6 +1479,7 @@ def file_update_api(request):
                     pass
         
         _invalidate_fs_query_caches()
+        _sync_single_file_to_full_cache(file_info.id)
         return JsonResponse({
             'success': True,
             'message': '更新成功'
@@ -2039,6 +1867,7 @@ def file_delete_api(request):
         message_parts.append('缩略图已保留')
         
         _invalidate_fs_query_caches()
+        _sync_single_file_to_full_cache(file_info.id)
         return JsonResponse({
             'success': True,
             'message': f'文件已删除（{"，".join(message_parts)}）'

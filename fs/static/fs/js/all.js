@@ -14,11 +14,12 @@ const PAGE_CACHE_TTL_MS = 15000;
 let cacheStatusPollTimer = null;
 let cacheStatusPollIntervalMs = 1000;
 let lastWarmupRunning = false;
+let isWarmupInitializing = false;
+let autoWarmupTriggered = false;
 
         // 初始化
         document.addEventListener('DOMContentLoaded', async function() {
             startCacheStatusPolling();
-            startWarmupInBackgroundIfNeeded();
             loadCategoriesAndTags();
             loadFilterOptions();
             await ensureFsWarmupAndInit();
@@ -90,6 +91,12 @@ let lastWarmupRunning = false;
                 setCacheButtonText('⟳ 重新缓存', false);
                 setCacheProgressText('');
                 lastWarmupRunning = false;
+                if (!autoWarmupTriggered) {
+                    autoWarmupTriggered = true;
+                    triggerWarmup(false).catch(() => {
+                        autoWarmupTriggered = false;
+                    });
+                }
             } catch (error) {
                 console.error('刷新缓存按钮状态失败:', error);
             }
@@ -162,20 +169,21 @@ let lastWarmupRunning = false;
         }
 
         async function ensureFsWarmupAndInit(forceRebuild = false) {
+            if (isWarmupInitializing) return;
+            isWarmupInitializing = true;
             try {
                 const status = await getWarmupStatus();
 
                 if (forceRebuild || !status.ready) {
-                    showLoadingIndicator('页面缓存初始化中，请稍候...');
                     await triggerWarmup(forceRebuild);
                     await waitForWarmupReady(forceRebuild);
                 }
 
                 await loadFiles();
-                hideLoadingIndicator();
             } catch (err) {
                 console.error('Warmup initialization failed:', err);
-                await loadFiles();
+            } finally {
+                isWarmupInitializing = false;
             }
         }
 
@@ -208,7 +216,7 @@ let lastWarmupRunning = false;
             let sameStepTicks = 0;
 
             try {
-                showWarmupModal(1, '正在检查预热状态…');
+                showWarmupModal(1, '正在缓存数据，请稍候...');
 
                 const data = await getWarmupStatus();
                 if (data.ready) {
@@ -229,7 +237,7 @@ let lastWarmupRunning = false;
 
                     showWarmupModal(
                         getWarmupProgressValue(pollData.progress),
-                        pollData.step || '正在预热数据…'
+                        `已缓存：${pollData.cached_count || 0} 条 / 总计：${pollData.total_count || 0} 条（${Math.floor(pollData.progress || 0)}%）`
                     );
 
                     if (pollData.ready) break;
@@ -255,12 +263,12 @@ let lastWarmupRunning = false;
                     }
                     lastStep = step;
 
+                    // 大数据量场景下，单次全量序列化可能持续较久，进度会短时间不变。
+                    // 这里不再快速失败回退，避免“缓存尚未就绪 -> 409”循环。
                     if (
-                        stuckTicks >= 15 ||
-                        sameStepTicks >= 15 ||
                         (step && step.indexOf('检测到陈旧预热状态') !== -1 && sameStepTicks >= 3)
                     ) {
-                        throw new Error('预热进度长时间无变化，已回退到直接加载页面');
+                        throw new Error('检测到陈旧预热状态，已请求重新启动预热');
                     }
 
                     if (!pollData.running) {
@@ -275,13 +283,10 @@ let lastWarmupRunning = false;
                     waitedMs += pollIntervalMs;
                 }
             } catch (e) {
-                console.error('FS warmup 检查/启动失败，回退到直接加载页面:', e);
+                console.error('FS warmup 检查/启动失败:', e);
             } finally {
                 hideWarmupModal();
                 pageDataCache.clear();
-                loadCategoriesAndTags();
-                loadFilterOptions();
-                loadFiles();
             }
         }
 
@@ -573,6 +578,12 @@ let lastWarmupRunning = false;
                     pageDataCache.set(requestKey, { ts: now, data: result.data });
                     renderFiles();
                     renderPagination();
+                } else if (result.code === 'CACHE_NOT_READY' || response.status === 409) {
+                    // 缓存未就绪时不弹错误，避免递归初始化
+                    if (!isWarmupInitializing) {
+                        await ensureFsWarmupAndInit(false);
+                    }
+                    return;
                 } else {
                     showToast(result.message, 'error');
                 }
